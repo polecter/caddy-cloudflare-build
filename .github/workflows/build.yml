@@ -102,7 +102,7 @@ jobs:
             echo '~~~'
           } > "$RUNNER_TEMP/notes.md"
           gh release create "caddy-$TAG" --target "$(git rev-parse HEAD)" \
-            --title "Caddy $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            --title "Caddy $CADDY" --notes-file "$RUNNER_TEMP/notes.md"
 
       - name: Record published inputs
         if: steps.check.outputs.build == 'true'
