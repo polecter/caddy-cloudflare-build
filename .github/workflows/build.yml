@@ -2,102 +2,114 @@ name: Build Caddy Cloudflare
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: Force Rebuild
+        type: boolean
+        default: false
   schedule:
     - cron: "17 8 * * *"
+  push:
+    branches: [main]
+    paths: [Dockerfile, .dockerignore, 'build/**']
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
+concurrency:
+  group: caddy-cloudflare-publish
+  cancel-in-progress: false
+
 jobs:
-  check-build-release:
+  publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/polecter/caddy-cloudflare
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          ref: main
 
-      - name: Get current upstream Caddy digest
-        id: digest
-        run: |
-          docker buildx imagetools inspect caddy:latest > /tmp/caddy.txt
-          DIGEST=$(grep -m1 "Digest:" /tmp/caddy.txt | awk '{print $2}')
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "Current digest: $DIGEST"
-
-      - name: Check if digest changed
+      - name: Resolve build inputs
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: bash .github/check.sh
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.check.outputs.build == 'true'
+
+      - name: Build locally
+        if: steps.check.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ steps.check.outputs.tag }}
+          build-args: |
+            CADDY_VERSION=${{ steps.check.outputs.caddy }}
+            CLOUDFLARE_VERSION=${{ steps.check.outputs.cloudflare }}
+            RUNTIME_DIGEST=${{ steps.check.outputs.runtime }}
+            BUILDER_DIGEST=${{ steps.check.outputs.builder }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+          no-cache: ${{ inputs.force || false }}
+
+      - name: Verify binary and module
+        if: steps.check.outputs.build == 'true'
         run: |
-          OLD_DIGEST=""
-          if [ -f .caddy-base-digest ]; then
-            OLD_DIGEST=$(cat .caddy-base-digest)
-          fi
+          image="$IMAGE:${{ steps.check.outputs.tag }}"
+          version=$(docker run --rm "$image" caddy version)
+          echo "$version"
+          test "${version%% *}" = "v${{ steps.check.outputs.caddy }}"
+          docker run --rm "$image" caddy list-modules | grep -Fx dns.providers.cloudflare
+          docker run --rm "$image" caddy build-info |
+            awk '$1=="dep" && $2=="github.com/caddy-dns/cloudflare" {print $3}' |
+            grep -Fx '${{ steps.check.outputs.cloudflare }}'
+        shell: bash
 
-          NEW_DIGEST="${{ steps.digest.outputs.digest }}"
-
-          echo "Old digest: $OLD_DIGEST"
-          echo "New digest: $NEW_DIGEST"
-
-          if [ "$OLD_DIGEST" = "$NEW_DIGEST" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Stop if no upstream change
-        if: steps.check.outputs.changed == 'false'
-        run: echo "Caddy upstream image unchanged. No build needed."
-
-      - name: Get Caddy version
-        if: steps.check.outputs.changed == 'true'
-        id: version
-        run: |
-          VERSION=$(docker run --rm caddy:latest caddy version | awk '{print $1}' | sed 's/^v//')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Caddy version: $VERSION"
-
-      - name: Login to GHCR
-        if: steps.check.outputs.changed == 'true'
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v4
+        if: steps.check.outputs.build == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
-      - name: Build and push
-        if: steps.check.outputs.changed == 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ghcr.io/polecter/caddy-cloudflare:latest
-            ghcr.io/polecter/caddy-cloudflare:${{ steps.version.outputs.version }}
-
-      - name: Save new digest
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          echo "${{ steps.digest.outputs.digest }}" > .caddy-base-digest
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git add .caddy-base-digest
-          git commit -m "Update Caddy base digest to ${{ steps.version.outputs.version }}" || exit 0
-          git push
-
-      - name: Create GitHub Release
-        if: steps.check.outputs.changed == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: caddy-${{ steps.version.outputs.version }}
-          name: Caddy ${{ steps.version.outputs.version }}
-          body: |
-            Custom Caddy image with Cloudflare DNS module.
-
-            Upstream Caddy digest:
-            `${{ steps.digest.outputs.digest }}`
-
-            Images:
-            - `ghcr.io/polecter/caddy-cloudflare:${{ steps.version.outputs.version }}`
-            - `ghcr.io/polecter/caddy-cloudflare:latest`
+      - name: Publish verified image and release
+        if: steps.check.outputs.build == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+          CADDY: ${{ steps.check.outputs.caddy }}
+        run: |
+          git fetch origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+          docker push "$IMAGE:$TAG"
+          for alias in "$CADDY" latest; do
+            docker tag "$IMAGE:$TAG" "$IMAGE:$alias"
+            docker push "$IMAGE:$alias"
+          done
+          {
+            echo "Image: $IMAGE:$TAG (also $CADDY, latest)"
+            echo '~~~json'
+            cat "$RUNNER_TEMP/inputs.json"
+            echo '~~~'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "caddy-$TAG" --target "$(git rev-parse HEAD)" \
+            --title "Caddy $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Record published inputs
+        if: steps.check.outputs.build == 'true'
+        run: |
+          jq '. + {built_at:now|todateiso8601}' "$RUNNER_TEMP/inputs.json" > .build-state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .build-state.json
+          git commit -m "Record published image ${{ steps.check.outputs.tag }}"
+          git push origin HEAD:main
