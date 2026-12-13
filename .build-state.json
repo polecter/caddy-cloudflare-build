@@ -1,0 +1,8 @@
+{
+  "caddy": "2.11.9",
+  "cloudflare": "v0.2.4",
+  "fingerprint": "4af022ea687e58d512705547466c717422f87869effe05e57699beb0df5ff230",
+  "runtime": "sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424",
+  "builder": "sha256:69a8293c8033dcb916b134efb57d0092ebc9f6aa1535d2dda8bda4e1f3eef003",
+  "built_at": "2026-12-13T01:04:46Z"
+}
